@@ -1,0 +1,132 @@
+{
+  "shap_e_commit": "50131012ee11c9d2617f3886c10f000d3c7a3b43",
+  "hardware": {
+    "cpu": "12th Gen Intel(R) Core(TM) i9-12900K",
+    "cpu_cores": 24,
+    "ram_gb": 125.5,
+    "os": "Linux-6.8.0-40-generic-x86_64-with-glibc2.39",
+    "python": "3.11.11",
+    "torch": "2.15.0+cu132",
+    "mps_available": false,
+    "cuda_available": true
+  },
+  "device": "cuda",
+  "precision": "fp16 autocast (use_fp16=True), fp32 weights",
+  "models": {
+    "text_encoder": "CLIP ViT-L/14 (inside text300M)",
+    "diffusion_model": "text300M (text_cond.pt)",
+    "decoder": "transmitter (transmitter.pt), STF mesh output",
+    "configs": {
+      "text300M": {
+        "d_latent": 1048576,
+        "inner": {
+          "cond_drop_prob": 0.1,
+          "heads": 16,
+          "init_scale": 0.25,
+          "layers": 24,
+          "name": "CLIPImagePointDiffusionTransformer",
+          "pos_emb_init_scale": 0.05,
+          "time_token_cond": true,
+          "token_cond": true,
+          "use_pos_emb": true,
+          "width": 1024
+        },
+        "latent_ctx": 1024,
+        "name": "SplitVectorDiffusion"
+      },
+      "diffusion": {
+        "mean_type": "x_start",
+        "schedule": "exp",
+        "timesteps": 1024
+      }
+    }
+  },
+  "sampling": {
+    "guidance_scale": 15.0,
+    "clip_denoised": true,
+    "use_fp16": true,
+    "use_karras": true,
+    "karras_steps": 64,
+    "sigma_min": 0.001,
+    "sigma_max": 160,
+    "s_churn": 0,
+    "sampler": "karras heun",
+    "batch_size": 1
+  },
+  "mesh": {
+    "method": "decode_latent_mesh -> STF SDF, marching cubes, STF renderer default grid (rendered via 2x2 pan cameras)"
+  },
+  "load_s": 25.163,
+  "load_mem": {
+    "peak_rss_mb": 3484.9,
+    "peak_cuda_allocated_mb": 4999.6,
+    "gpu": "NVIDIA GeForce RTX 3090"
+  },
+  "peak_rss_process_mb": 3008.2,
+  "runs": [
+    {
+      "prompt": "a shark",
+      "seed": 0,
+      "ply": "shark_seed0.ply",
+      "inference_s": 8.159,
+      "inference_mem": {
+        "peak_rss_mb": 2984.4,
+        "peak_cuda_allocated_mb": 4806.1,
+        "gpu": "NVIDIA GeForce RTX 3090"
+      },
+      "mesh_extraction_s": 0.555,
+      "mesh_mem": {
+        "peak_rss_mb": 3007.7,
+        "peak_cuda_allocated_mb": 4791.4,
+        "gpu": "NVIDIA GeForce RTX 3090"
+      },
+      "vertices": 9638,
+      "faces": 19256,
+      "latent_mean": -0.01022290624678135,
+      "latent_std": 0.7417400479316711
+    },
+    {
+      "prompt": "a red wooden chair",
+      "seed": 1,
+      "ply": "chair_seed1.ply",
+      "inference_s": 7.369,
+      "inference_mem": {
+        "peak_rss_mb": 3005.7,
+        "peak_cuda_allocated_mb": 4810.2,
+        "gpu": "NVIDIA GeForce RTX 3090"
+      },
+      "mesh_extraction_s": 0.531,
+      "mesh_mem": {
+        "peak_rss_mb": 3011.0,
+        "peak_cuda_allocated_mb": 4793.0,
+        "gpu": "NVIDIA GeForce RTX 3090"
+      },
+      "vertices": 15824,
+      "faces": 31644,
+      "latent_mean": -0.0016528669511899352,
+      "latent_std": 0.7560431361198425
+    },
+    {
+      "prompt": "an airplane",
+      "seed": 2,
+      "ply": "airplane_seed2.ply",
+      "inference_s": 7.373,
+      "inference_mem": {
+        "peak_rss_mb": 3007.1,
+        "peak_cuda_allocated_mb": 4810.2,
+        "gpu": "NVIDIA GeForce RTX 3090"
+      },
+      "mesh_extraction_s": 0.409,
+      "mesh_mem": {
+        "peak_rss_mb": 3008.2,
+        "peak_cuda_allocated_mb": 4791.9,
+        "gpu": "NVIDIA GeForce RTX 3090"
+      },
+      "vertices": 10708,
+      "faces": 21416,
+      "latent_mean": -0.011568204499781132,
+      "latent_std": 0.7536028027534485
+    }
+  ],
+  "note": "First prompt includes cold-start/warmup effects. Memory sampled every 5 ms."
+}

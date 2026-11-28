@@ -111,8 +111,16 @@ def hardware_info():
         except Exception:
             return None
 
+    def linux_cpu():
+        try:
+            for line in open("/proc/cpuinfo"):
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+        except OSError:
+            return None
+
     return {
-        "cpu": sh(["sysctl", "-n", "machdep.cpu.brand_string"]) or platform.processor(),
+        "cpu": sh(["sysctl", "-n", "machdep.cpu.brand_string"]) or linux_cpu() or platform.processor(),
         "cpu_cores": os.cpu_count(),
         "ram_gb": round(psutil.virtual_memory().total / 2**30, 1),
         "os": platform.platform(),
