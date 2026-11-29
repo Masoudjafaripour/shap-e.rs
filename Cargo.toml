@@ -2,5 +2,33 @@
 name = "shap-e-rs"
 version = "0.1.0"
 edition = "2024"
+description = "Rust/Candle port of OpenAI Shap-E (work in progress)"
+license = "MIT"
+
+[lib]
+name = "shap_e"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shap-e-rs"
+path = "src/main.rs"
+
+[features]
+default = []
+# Build Candle's CUDA backend (needs nvcc; see .cargo/config.toml).
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
+[dev-dependencies]
+half = "2"
 
 [dependencies]
+anyhow = "1"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
+regex = "1.13.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[profile.release]
+debug = 1
