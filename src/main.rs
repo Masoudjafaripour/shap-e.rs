@@ -8,6 +8,8 @@
 //!   shap-e-rs clip       [--device D] [--dtype auto|f32|f16] [--repeats N] [--json]
 //!                        encode the benchmark prompts, compare every stage with the
 //!                        PyTorch reference, report latency and memory
+//!   shap-e-rs text300m   [--device D] [--dtype f16|f32] [--batch B] [--warmup N] [--repeats N] [--json] [--no-parity] [--fast all|softmax,scale,bias]
+//!                        text300M forward: parity vs PyTorch (every stage), latency, memory
 //!
 //! D is cpu (default), cuda or cuda:N. DIR defaults to ./weights.
 
@@ -22,6 +24,7 @@ use shap_e::config::Configs;
 use shap_e::device::{parse_device, sync};
 use shap_e::mem::{gpu_mib_this_process, rss_mib};
 use shap_e::reference::{agreement, load_reference, verify};
+use shap_e::text300m::{FastPaths, Precision, Text300M, Trace};
 use shap_e::weights::Checkpoint;
 
 const CHECKPOINTS: [&str; 3] = ["text_cond", "transmitter", "clip_text"];
@@ -36,12 +39,14 @@ struct Args {
     direct: bool,
     dtype: String,
     rest: Vec<String>,
+    batch: usize,
+    warmup: usize,
 }
 
 fn parse_args() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().unwrap_or_else(|| "help".into());
-    let mut a = Args { cmd, device: "cpu".into(), weights: "weights".into(), only: None, repeats: 3, json: false, direct: false, dtype: "auto".into(), rest: vec![] };
+    let mut a = Args { cmd, device: "cpu".into(), weights: "weights".into(), only: None, repeats: 3, json: false, direct: false, dtype: "auto".into(), rest: vec![], batch: 2, warmup: 5 };
     while let Some(flag) = it.next() {
         let mut val = || it.next().with_context(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -52,6 +57,10 @@ fn parse_args() -> Result<Args> {
             "--json" => a.json = true,
             "--direct" => a.direct = true,
             "--dtype" => a.dtype = val()?,
+            "--batch" => a.batch = val()?.parse()?,
+            "--no-parity" => a.rest.push("no-parity".into()),
+            "--fast" => a.rest.push(format!("fast={}", val()?)),
+            "--warmup" => a.warmup = val()?.parse()?,
             f if f.starts_with("--") => bail!("unknown flag {f}"),
             _ => a.rest.push(flag),
         }
@@ -68,8 +77,9 @@ fn main() -> Result<()> {
         "bench-load" => bench_load(&args),
         "tokenize" => tokenize_cmd(&args),
         "clip" => clip_cmd(&args),
+        "text300m" => text300m_cmd(&args),
         _ => {
-            println!("usage: shap-e-rs <smoke|inspect|verify|bench-load|tokenize|clip> [--device cpu|cuda] [--weights DIR]");
+            println!("usage: shap-e-rs <smoke|inspect|verify|bench-load|tokenize|clip|text300m> [--device cpu|cuda] [--weights DIR]");
             Ok(())
         }
     }
@@ -353,3 +363,156 @@ fn clip_cmd(args: &Args) -> Result<()> {
     }
     Ok(())
 }
+
+/// text300M forward pass: per-stage parity against PyTorch and benchmark.
+fn text300m_cmd(args: &Args) -> Result<()> {
+    let device = parse_device(&args.device)?;
+    let precision = match args.dtype.as_str() {
+        "auto" => if device.is_cuda() { Precision::F16Autocast } else { Precision::F32 },
+        "f16" => Precision::F16Autocast,
+        "f32" => Precision::F32,
+        d => bail!("unknown dtype {d} (f16 = torch fp16 autocast, f32)"),
+    };
+    let parity = !args.rest.iter().any(|r| r == "no-parity");
+    // --fast all | softmax,scale,bias (any subset)
+    let mut fast = FastPaths::default();
+    if let Some(spec) = args.rest.iter().find_map(|r| r.strip_prefix("fast=")) {
+        for f in spec.split(',') {
+            match f {
+                "all" => fast = FastPaths::all(),
+                "softmax" => fast.softmax_f16 = true,
+                "scale" => fast.fold_qk_scale = true,
+                "bias" => fast.fused_bias = true,
+                "none" => {}
+                f => bail!("unknown fast path {f} (all, softmax, scale, bias)"),
+            }
+        }
+    }
+    if device.is_cuda() {
+        Tensor::zeros(1, DType::F32, &device)?;
+        sync(&device)?;
+    }
+    let gpu_ctx = gpu_mib_this_process();
+    let cfg = Configs::load(args.weights.join("configs.json"))?;
+
+    let t = Instant::now();
+    // Load and cast on the host, then upload: only the final weights touch the GPU.
+    let ck = Checkpoint::load("text_cond", args.weights.join("text_cond.safetensors"), &Device::Cpu)?;
+    let model = Text300M::with_options(&ck, &cfg.text300m, precision, fast, Some(&device))?;
+    drop(ck);
+    sync(&device)?;
+    let t_load = t.elapsed().as_secs_f64();
+    let gpu_loaded = gpu_mib_this_process();
+    let pool_loaded = pool_stats();
+    let tag = if precision == Precision::F32 { "f32" } else { "f16" };
+    let mut report = serde_json::json!({
+        "device": args.device, "precision": format!("{precision:?}"), "fast_paths": format!("{fast:?}"), "load_s": t_load,
+        "memory_mib": {"gpu_context": gpu_ctx, "gpu_after_load": gpu_loaded},
+    });
+
+    // ---- parity: identical inputs to PyTorch, every recorded stage
+    if parity {
+        let r = candle_core::safetensors::load(args.weights.join(format!("text300m_reference_{tag}.safetensors")), &device)?;
+        // For f16, also measure distance to the f32 reference (= own rounding error),
+        // next to PyTorch-f16's distance to it (the fp16 noise floor).
+        let r32 = if tag == "f16" {
+            Some(candle_core::safetensors::load(args.weights.join("text300m_reference_f32.safetensors"), &device)?)
+        } else {
+            None
+        };
+        let mut tr = Trace::default();
+        let out = model.forward_traced(&r["x"], &r["t"], &r["emb"], Some(&mut tr))?;
+        let _ = out;
+        let mut cmp = serde_json::Map::new();
+        if !args.json {
+            println!("parity vs PyTorch ({tag}, batch {}):", r["x"].dim(0)?);
+            print!("  {:16} {:>8} {:>10} {:>10} {:>10} {:>11}", "stage", "dtype", "max_abs", "mean_abs", "rel_l2", "1-min_cos");
+            if r32.is_some() {
+                print!("   {:>14} {:>14}", "rust-vs-f32ref", "torch-vs-f32ref");
+            }
+            println!();
+        }
+        for (name, t) in &tr.0 {
+            let Some(want) = r.get(name.as_str()) else { continue };
+            let a = agreement(t, want)?;
+            let mut entry = serde_json::to_value(a)?;
+            let floor = match &r32 {
+                Some(r32) => {
+                    let ours = agreement(t, &r32[name.as_str()])?;
+                    let theirs = agreement(want, &r32[name.as_str()])?;
+                    entry["rel_l2_vs_f32_ref"] = ours.rel_l2.into();
+                    entry["torch_f16_rel_l2_vs_f32_ref"] = theirs.rel_l2.into();
+                    Some((ours.rel_l2, theirs.rel_l2))
+                }
+                None => None,
+            };
+            if !args.json {
+                print!("  {name:16} {:>8} {:10.2e} {:10.2e} {:10.2e} {:11.2e}", format!("{:?}", t.dtype()), a.max_abs, a.mean_abs, a.rel_l2, 1.0 - a.min_cos);
+                if let Some((o, th)) = floor {
+                    print!("   {o:14.2e} {th:14.2e}");
+                }
+                println!();
+            }
+            cmp.insert(name.clone(), entry);
+        }
+        report["agreement"] = cmp.into();
+    }
+
+    // ---- benchmark: random inputs of the requested batch, warm-up, synchronised timing
+    let b = args.batch;
+    let x = Tensor::randn(0f32, 1.0, (b, cfg.text300m.d_latent), &device)?;
+    let tt = Tensor::new(vec![512f32; b], &device)?;
+    let emb = Tensor::randn(0f32, 1.0, (b, 768), &device)?;
+    for _ in 0..args.warmup {
+        model.forward(&x, &tt, &emb)?;
+    }
+    sync(&device)?;
+    pool_reset();
+    let mut times = vec![];
+    for _ in 0..args.repeats.max(1) {
+        let t = Instant::now();
+        let out = model.forward(&x, &tt, &emb)?;
+        sync(&device)?;
+        times.push(t.elapsed().as_secs_f64());
+        drop(out);
+    }
+    let gpu_peak = gpu_mib_this_process();
+    let pool_fwd = pool_stats();
+    let med = median(times.clone());
+    let min = times.iter().cloned().fold(f64::INFINITY, f64::min);
+    let (_, rss_peak) = rss_mib().unwrap_or_default();
+    report["bench"] = serde_json::json!({
+        "batch": b, "warmup": args.warmup, "iters": times.len(),
+        "median_ms": med * 1e3, "min_ms": min * 1e3, "mean_ms": times.iter().sum::<f64>() / times.len() as f64 * 1e3,
+        "samples_per_s": b as f64 / med,
+        "tokens_per_s": (b * (cfg.text300m.latent_ctx + 2)) as f64 / med,
+    });
+    report["memory_mib"]["gpu_process_end"] = serde_json::json!(gpu_peak);
+    // weights resident after load, and the forward pass's peak live allocations
+    report["memory_mib"]["pool_used_after_load"] = serde_json::json!(pool_loaded.map(|p| p.0));
+    report["memory_mib"]["pool_peak_used_forward"] = serde_json::json!(pool_fwd.map(|p| p.1));
+    report["memory_mib"]["pool_peak_reserved_forward"] = serde_json::json!(pool_fwd.map(|p| p.2));
+    report["memory_mib"]["rss_peak"] = serde_json::json!(rss_peak);
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("load {:.2}s | batch {b}: median {:.2} ms, min {:.2} ms ({:.1} samples/s) | memory {}",
+                 t_load, med * 1e3, min * 1e3, b as f64 / med, report["memory_mib"]);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn pool_stats() -> Option<(f64, f64, f64)> {
+    shap_e::mem::cuda_pool::stats_mib(0)
+}
+#[cfg(not(feature = "cuda"))]
+fn pool_stats() -> Option<(f64, f64, f64)> {
+    None
+}
+#[cfg(feature = "cuda")]
+fn pool_reset() {
+    shap_e::mem::cuda_pool::reset_peaks(0)
+}
+#[cfg(not(feature = "cuda"))]
+fn pool_reset() {}
